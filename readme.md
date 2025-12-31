@@ -1,99 +1,147 @@
-项目概述 / Project Overview
+# Remote Dataset Processor (SSH-Based)
 
-本项目包含一个用于批量处理 ZIP 压缩包并上传到远程服务器的 Python 脚本。处理步骤包括解压、重命名特定 JSON 为 `annotations.json`、收集并保留指定的文件/文件夹、清理不需要的文件、重新打包以及通过 SSH 将结果上传并在服务器上解压。
+这是一个高效的远程数据集处理工具集，包含三个核心脚本，分别负责**下载**、**上传**和**远程处理**。
 
-This repository contains a Python script to batch-process ZIP archives: extract, normalize files and folders, remove unnecessary items, repack, upload to a remote server via SSH, and extract there.
+与传统的“下载-处理-上传”模式不同，本工具集的核心处理脚本采用**远程编排**模式：直接在服务器上执行解压和清洗操作，仅从本地上传轻量级的 JSON 标注文件。
 
-主要功能 / Key Features
+## 脚本概览
 
-- 批量处理：自动扫描指定目录并逐个处理 ZIP 文件
-- 智能重组：查找并收集必需文件/文件夹到以 ZIP 名命名的子目录
-- 自动重命名：将找到的目标 JSON 重命名为 `annotations.json`
-- 清理无关文件：移除非必需内容以减小上传体积
-- 上传并解压：使用 SSH/SFTP 上传到远程服务器并在服务器上解压
-- 可配置：本地目录、服务器地址、用户名和远程目录均可在脚本中配置
+| 脚本名 | 功能描述 | 适用场景 |
+| :--- | :--- | :--- |
+| **`download_zips.py`** | **批量下载**：根据本地 JSON 文件名，从 DataWeave 平台批量下载对应的 ZIP 数据包到本地。 | 当你需要先将数据从云平台拉取到本地硬盘时。 |
+| **`upload_zips.py`** | **批量上传**：将本地的 ZIP 文件批量上传到远程服务器。 | 当数据在本地，需要传输到服务器进行处理时。 |
+| **`process_zip.py`** | **远程处理**：SSH 连接服务器，自动解压 ZIP、上传匹配的 JSON、清洗数据并归档。 | 当 ZIP 包已经在服务器上，需要进行解压和格式化处理时。 |
+| **`upload_jsons.py`** | **JSON 上传**：仅将本地 JSON 文件上传到服务器对应文件夹中。 | 当服务器已有解压后的数据，仅需补充或更新标注文件时。 |
 
-必需文件/文件夹列表 / Required files and folders
+---
 
-处理过程中脚本会尝试查找并保留下列项目（共 15 项）：
+## 1. 下载脚本 (`download_zips.py`)
 
-- `annotations.json` (如果找到其它命名的 JSON，会被重命名为此)
-- `camera_cam_3M_front/`
-- `camera_cam_3M_left/`
-- `camera_cam_3M_right/`
-- `camera_cam_3M_rear/`
-- `camera_cam_8M_wa_front/`
-- `combined_scales/`
-- `ins.json`
-- `iv_points_front_left/`
-- `iv_points_front_mid/`
-- `iv_points_front_right/`
-- `iv_points_rear_left/`
-- `iv_points_rear_right/`
-- `sensor_config_combined_latest.json`
+根据本地的 JSON 文件列表，自动去 DataWeave 平台下载对应的 ZIP 包。
 
-（注：脚本会保留这些项目并删除其它非必需文件/文件夹。）
+### 配置
+修改脚本顶部的配置区域：
+*   `JSON_DIR`: 本地 JSON 文件所在目录（用于获取文件名列表）。
+*   `SAVE_DIR`: 下载文件的保存路径。
+*   `AUTH_TOKEN`: DataWeave 的 Bearer Token (需抓包获取)。
+*   `DATAWEAVE_PATH_TEMPLATE`: DataWeave 上的文件路径模板。
 
-环境要求 / Requirements
-
-- Python 3.6+
-- 依赖包：`paramiko`（用于 SSH/SFTP 上传）
-
-安装依赖 / Install dependencies
-
-建议使用虚拟环境，然后安装依赖：
-
+### 运行
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install --upgrade pip
-pip install paramiko
+python download_zips.py
 ```
 
-配置 / Configuration
+---
 
-在 `process_zip.py` 中修改下列配置变量为你的环境值：
+## 2. 上传脚本 (`upload_zips.py`)
 
-- `LOCAL_DIR`：本地包含 ZIP 文件的目录
-- `SERVER_IP`：远程服务器 IP
-- `SERVER_USER`：远程服务器用户名
-- `SERVER_DIR`：远程目标目录（脚本会将文件上传到此目录并在服务器上解压）
+将本地文件夹中的 ZIP 包批量上传到远程服务器。
 
-示例配置片段：
+### 配置
+*   `LOCAL_ZIP_DIR`: 本地 ZIP 文件目录。
+*   `SERVER_IP` / `SERVER_USER`: 服务器连接信息。
+*   `SERVER_TARGET_DIR`: 服务器上的目标存储路径。
 
-```python
-LOCAL_DIR = "/media/zgw/WD/from_rere/1230_roadedge/"
-SERVER_IP = "222.223.112.212"
-SERVER_USER = "user"
-SERVER_DIR = "/data01/seg_dataset/roadedge"
-```
-
-使用方法 / Usage
-
-在终端运行脚本：
-
+### 运行
 ```bash
-python3 process_zip.py
+python upload_zips.py
 ```
 
-脚本会：
+---
 
-1. 扫描 `LOCAL_DIR` 下的所有 `.zip` 文件
-2. 逐个处理：解压到临时目录、重命名目标 JSON 为 `annotations.json`、收集并移动必要文件到以 ZIP 名命名的子目录、删除无关文件、重新打包
-3. 使用 SSH/SFTP 上传新的 ZIP 到 `SERVER_DIR`，并在服务器上解压后删除该 ZIP
+## 3. 远程处理脚本 (`process_zip.py`)
 
-安全与注意事项 / Security & Notes
+**核心脚本**。它不传输 ZIP 文件，而是指挥服务器处理已有的 ZIP 文件。
 
-- 脚本默认使用 SSH 密钥认证（请确保你的 SSH 私钥已配置在 `ssh-agent` 或默认 `~/.ssh` 路径）
-- 上传前请务必检查 `LOCAL_DIR` 与 `SERVER_DIR` 设置，避免误覆盖远程数据
-- 建议先在小批量文件上测试脚本，确认行为符合预期
+### 核心优势
+*   **极速处理**：避免了 GB 级 ZIP 文件的网络传输，所有重型 I/O 操作都在服务器本地完成。
+*   **远程注入**：自动将处理逻辑（Worker Script）部署到服务器临时目录。
+*   **智能同步**：自动匹配本地的 JSON 标注文件并上传到服务器对应位置。
+*   **断点续传**：处理成功的 ZIP 文件会被重命名为 `processed_` 前缀。
 
-常见问题 / Troubleshooting
+### 工作流程
+1.  **连接**：SSH 连接远程服务器。
+2.  **扫描**：获取服务器上所有未处理的 ZIP 文件。
+3.  **循环处理**：
+    *   在本地查找对应的 JSON 文件。
+    *   将 JSON 上传到服务器临时目录。
+    *   发送指令触发服务器端的解压、清洗、移动操作。
+    *   成功后，重命名服务器上的原始 ZIP 文件。
 
-- 如果连接失败：检查网络、`SERVER_IP`、`SERVER_USER`，并验证 SSH 密钥是否可用
-- 如果缺少依赖：运行 `pip install paramiko`
-- 日志/输出：脚本会在控制台打印处理进度，建议观察每个文件的处理结果以便发现问题
+### 配置
+*   `LOCAL_JSON_DIR`: 本地 JSON 文件夹路径。
+*   `SERVER_ZIP_DIR`: 服务器上存放 ZIP 的目录。
+*   `SERVER_OUTPUT_DIR`: 处理结果的输出目录。
+*   `RENAME_JSON`: 是否将上传的 JSON 重命名为 `annotations.json` (True/False)。
 
-变更记录 / Changelog
+### 运行
+```bash
+python process_zip.py
+```
 
-- 优化说明文档，整理使用步骤与配置示例
+---
+
+## 4. JSON 上传脚本 (`upload_jsons.py`)
+
+将本地 JSON 文件上传到服务器上已存在的对应文件夹中。
+
+### 配置
+*   `LOCAL_JSON_DIR`: 本地 JSON 目录。
+*   `SERVER_BASE_DIR`: 服务器上的基础数据目录。
+*   `TARGET_SUBDIR_NAME`: 目标子目录名（留空则直接放在根目录）。
+
+### 运行
+```bash
+python upload_jsons.py
+```
+
+---
+
+## 环境要求
+
+### 本地环境 (Local)
+*   Python 3.6+
+*   依赖库：
+    ```bash
+    pip install paramiko requests
+    ```
+
+### 远程服务器 (Remote)
+*   Linux 系统
+*   已安装 Python 3 (`python3` 命令可用)
+*   SSH 服务开启
+
+# 远程服务器上存放原始 ZIP 文件的目录
+# 建议先将 NAS 上的文件复制到服务器本地硬盘以获得最佳性能
+SERVER_ZIP_DIR = "/data01/seg_dataset/blind_zips"
+
+# 远程服务器上处理结果的输出目录
+SERVER_OUTPUT_DIR = "/data01/seg_dataset/blind_processed"
+# ===========================================
+```
+
+## 运行方法
+
+1.  确保远程服务器上有待处理的 ZIP 文件。
+2.  确保本地有对应的 JSON 文件。
+3.  运行脚本：
+    ```bash
+    python3 process_zip.py
+    ```
+
+## 数据白名单
+
+脚本在服务器端清洗时，仅保留以下文件/文件夹：
+
+1.  `annotations.json` (由上传的 JSON 重命名)
+2.  `sample.json`
+3.  `ins.json`
+4.  `sensor_config_combined_latest.json`
+5.  `combined_scales/`
+6.  `camera_cam_3M_front/` ... (以及其他相机和点云文件夹)
+
+## 常见问题
+
+*   **Permission denied**: 确保 `SERVER_USER` 对 `SERVER_ZIP_DIR` 和 `SERVER_OUTPUT_DIR` 有读写权限。
+*   **JSON not found**: 脚本支持精确匹配 (`name.json`) 和模糊匹配 (`name` in filename)。请检查本地 JSON 文件名。
+*   **SSH 连接失败**: 建议配置 SSH Key 免密登录，或者确保网络通畅。

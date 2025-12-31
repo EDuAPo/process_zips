@@ -1,13 +1,38 @@
+"""
+功能说明：
+此脚本用于自动化处理远程服务器上的 ZIP 数据包。
+主要流程：
+1. 连接远程服务器，扫描待处理的 ZIP 文件。
+2. 在本地查找与 ZIP 文件名匹配的 JSON 标注文件，并上传到服务器。
+3. 在服务器上解压 ZIP，并将上传的 JSON 文件整合进去。
+4. 根据配置决定是否将 JSON文件 重命名为 annotations.json。
+5. 将整理好的数据移动到目标输出目录，并标记原 ZIP 为已处理。
+"""
+
 import os
-import zipfile
-import re
-import shutil
 import paramiko
-import tempfile
-from pathlib import Path
 import logging
-from typing import Optional, Tuple, List, Dict
-import psutil  # 需要安装：pip install psutil
+from pathlib import Path
+import time
+
+# ================= 配置区域 =================
+# 本地 JSON 文件夹路径
+LOCAL_JSON_DIR = "/home/zgw/Documents/xwechat_files/wxid_9ld5cs6dso1c22_9b74/msg/file/2025-12/json/json/"
+
+# 远程服务器配置
+SERVER_IP = "222.223.112.212"
+SERVER_USER = "user"
+# 远程服务器上存放 ZIP 文件的目录
+SERVER_ZIP_DIR = "/data01/rere_zips"
+# 远程服务器上处理结果的输出目录 (通常和 ZIP 目录一样，或者不同)
+SERVER_OUTPUT_DIR = "/data01/seg_dataset/test"
+
+# 是否将上传的 JSON 文件重命名为 annotations.json
+# True: 重命名为 annotations.json (默认)
+# False: 保持原文件名
+RENAME_JSON = True
+
+# ===========================================
 
 # 配置日志
 logging.basicConfig(
@@ -17,649 +42,259 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-class ZipProcessor:
-    def __init__(self, local_dir: str, json_dir: str, server_ip: str, server_user: str, 
-                 server_dir: str, temp_dir: str = None):
-        """
-        初始化处理器
-        
-        Args:
-            local_dir: 本地ZIP文件目录
-            json_dir: JSON文件目录（存放与ZIP同名的JSON文件）
-            server_ip: 服务器IP
-            server_user: 服务器用户名
-            server_dir: 服务器目标目录
-            temp_dir: 临时目录路径（可选，用于指定有足够空间的位置）
-        """
-        self.local_dir = Path(local_dir)
-        self.json_dir = Path(json_dir)
-        self.server_ip = server_ip
-        self.server_user = server_user
-        self.server_dir = Path(server_dir)
-        
-        # 设置临时目录
-        if temp_dir:
-            self.temp_dir = Path(temp_dir)
-            self.temp_dir.mkdir(parents=True, exist_ok=True)
-            logger.info(f"使用指定的临时目录: {self.temp_dir}")
-        else:
-            # 使用有足够空间的分区作为临时目录
-            self.temp_dir = self._find_large_temp_dir()
-            logger.info(f"使用自动选择的临时目录: {self.temp_dir}")
-        
-        # 验证本地目录
-        if not self.local_dir.exists():
-            raise ValueError(f"本地目录不存在: {local_dir}")
-        if not self.local_dir.is_dir():
-            raise ValueError(f"本地路径不是目录: {local_dir}")
-        
-        # 验证JSON目录
-        if not self.json_dir.exists():
-            raise ValueError(f"JSON目录不存在: {json_dir}")
-        if not self.json_dir.is_dir():
-            raise ValueError(f"JSON路径不是目录: {json_dir}")
-        
-        # 检查临时目录空间
-        self._check_temp_space()
-    
-    def _find_large_temp_dir(self) -> Path:
-        """查找有足够空间的临时目录"""
-        # 尝试几个可能有足够空间的位置
-        possible_dirs = [
-            "/media/zgw/WD/temp",  # WD硬盘上的临时目录
-            "/tmp",
-            "/var/tmp",
-            "/home/zgw/temp",
-            str(self.local_dir.parent / "temp"),  # ZIP文件目录的父目录下的temp
-        ]
-        
-        for dir_path in possible_dirs:
-            try:
-                path = Path(dir_path)
-                path.mkdir(parents=True, exist_ok=True)
-                
-                # 检查该目录所在分区的可用空间
-                usage = psutil.disk_usage(str(path))
-                free_gb = usage.free / (1024**3)  # 转换为GB
-                
-                if free_gb > 50:  # 至少需要50GB空间
-                    logger.info(f"找到可用空间充足的目录: {dir_path} (可用空间: {free_gb:.1f} GB)")
-                    return path
-                else:
-                    logger.info(f"目录 {dir_path} 空间不足 (可用空间: {free_gb:.1f} GB)")
-            except Exception as e:
-                logger.debug(f"无法使用目录 {dir_path}: {str(e)}")
-                continue
-        
-        # 如果都没找到，使用系统临时目录
-        return Path(tempfile.gettempdir())
-    
-    def _check_temp_space(self):
-        """检查临时目录空间"""
-        try:
-            usage = psutil.disk_usage(str(self.temp_dir))
-            free_gb = usage.free / (1024**3)
-            logger.info(f"临时目录可用空间: {free_gb:.1f} GB")
-            
-            if free_gb < 20:
-                logger.warning(f"临时目录空间可能不足 (可用空间: {free_gb:.1f} GB)")
-        except Exception as e:
-            logger.warning(f"无法检查临时目录空间: {str(e)}")
-    
-    def find_external_json(self, zip_stem: str) -> Optional[Path]:
-        """
-        从外部JSON目录查找与ZIP同名的JSON文件
-        
-        Args:
-            zip_stem: ZIP文件名（不含扩展名）
-            
-        Returns:
-            找到的JSON文件路径，如果未找到则返回None
-        """
-        # 尝试多种可能的JSON文件名
-        possible_names = [
-            f"{zip_stem}.json",           # 完全匹配
-        ]
-        
-        for json_name in possible_names:
-            json_path = self.json_dir / json_name
-            if json_path.exists():
-                logger.info(f"找到外部JSON文件: {json_name}")
-                return json_path
-        
-        # 如果找不到完全匹配的，尝试查找包含ZIP文件名的JSON文件
-        logger.info(f"正在搜索包含 {zip_stem} 的JSON文件...")
-        for json_file in self.json_dir.glob("*.json"):
-            if zip_stem in json_file.stem:
-                logger.info(f"找到匹配的JSON文件: {json_file.name}")
-                return json_file
-        
-        # 列出JSON目录中的文件以帮助调试
-        json_files = list(self.json_dir.glob("*.json"))
-        if json_files:
-            logger.warning(f"JSON目录中的文件: {[f.name for f in json_files[:5]]}")
-        
-        return None
-    
-    def find_common_directory_for_all_items(self, extract_dir: Path) -> Optional[Path]:
-        """
-        找到包含其他14个必需文件的目录（同一层）
-        
-        Args:
-            extract_dir: 解压目录
-            
-        Returns:
-            包含其他14个必需文件的目录路径，如果未找到则返回None
-        """
-        # 其他14个必需项目（不包括annotations.json，但包括sample.json）
-        other_required_items = [
-            "camera_cam_3M_front",  # 文件夹
-            "camera_cam_3M_left",   # 文件夹
-            "camera_cam_3M_right",  # 文件夹
-            "camera_cam_3M_rear",   # 文件夹
-            "camera_cam_8M_wa_front",  # 文件夹
-            "combined_scales",      # 文件夹
-            "ins.json",             # 文件
-            "iv_points_front_left",  # 文件夹
-            "iv_points_front_mid",   # 文件夹
-            "iv_points_front_right", # 文件夹
-            "iv_points_rear_left",   # 文件夹
-            "iv_points_rear_right",  # 文件夹
-            "sensor_config_combined_latest.json",  # 文件
-            "sample.json",           # 文件 - 现在也作为必需文件
-        ]
-        
-        # 记录每个目录包含的其他14个项目的数量
-        directory_counts = {}
-        
-        # 遍历所有目录，统计每个目录包含的其他14个项目的数量
-        for root, dirs, files in os.walk(extract_dir):
-            current_dir = Path(root)
-            
-            count = 0
-            
-            # 检查当前目录下的文件夹
-            for dir_name in dirs:
-                if dir_name in other_required_items:
-                    count += 1
-            
-            # 检查当前目录下的文件
-            for file_name in files:
-                if file_name in other_required_items:
-                    count += 1
-            
-            if count > 0:
-                directory_counts[current_dir] = count
-        
-        if not directory_counts:
-            logger.warning("未找到任何必需项目")
-            return None
-        
-        # 找到包含最多项目的目录
-        best_dir = max(directory_counts.items(), key=lambda x: x[1])[0]
-        best_count = directory_counts[best_dir]
-        
-        logger.info(f"找到包含 {best_count}/14 个其他必需项目的目录: {best_dir.relative_to(extract_dir)}")
-        
-        return best_dir
-    
-    def collect_and_move_all_required_items(self, extract_dir: Path, common_dir: Path, subfolder_path: Path) -> int:
-        """
-        收集其他14个必需项目并移动到一级子目录
-        
-        Args:
-            extract_dir: 解压目录
-            common_dir: 包含大部分必需项目的目录
-            subfolder_path: 目标一级子目录
-            
-        Returns:
-            成功移动的项目数量
-        """
-        moved_count = 0
-        
-        # 其他14个必需项目（包括sample.json）
-        other_required_items = [
-            "camera_cam_3M_front",  # 文件夹
-            "camera_cam_3M_left",   # 文件夹
-            "camera_cam_3M_right",  # 文件夹
-            "camera_cam_3M_rear",   # 文件夹
-            "camera_cam_8M_wa_front",  # 文件夹
-            "combined_scales",      # 文件夹
-            "ins.json",             # 文件
-            "iv_points_front_left",  # 文件夹
-            "iv_points_front_mid",   # 文件夹
-            "iv_points_front_right", # 文件夹
-            "iv_points_rear_left",   # 文件夹
-            "iv_points_rear_right",  # 文件夹
-            "sensor_config_combined_latest.json",  # 文件
-            "sample.json"           # 文件 - 必需文件
-        ]
-        
-        # 确保目标目录存在
-        subfolder_path.mkdir(parents=True, exist_ok=True)
-        
-        # 首先在共同目录中查找
-        found_items = []
-        for item_name in other_required_items:
-            item_path = common_dir / item_name
-            if item_path.exists():
-                found_items.append((item_name, item_path))
-        
-        # 如果共同目录中没有全部找到，在整个解压目录中搜索
-        if len(found_items) < len(other_required_items):
-            missing_items = [item for item in other_required_items if item not in [name for name, _ in found_items]]
-            logger.info(f"在共同目录中找到 {len(found_items)} 个项目，正在搜索缺失的项目...")
-            
-            for item_name in missing_items:
-                # 在整个解压目录中搜索
-                for root, dirs, files in os.walk(extract_dir):
-                    current_dir = Path(root)
-                    
-                    # 检查文件夹
-                    if item_name in dirs:
-                        item_path = current_dir / item_name
-                        if (item_name, item_path) not in found_items:
-                            found_items.append((item_name, item_path))
-                            break
-                    
-                    # 检查文件
-                    if item_name in files:
-                        item_path = current_dir / item_name
-                        if (item_name, item_path) not in found_items:
-                            found_items.append((item_name, item_path))
-                            break
-        
-        # 移动找到的所有项目
-        for item_name, source_path in found_items:
-            target_path = subfolder_path / item_name
-            
-            try:
-                # 如果目标已存在，先删除
-                if target_path.exists():
-                    if target_path.is_dir():
-                        shutil.rmtree(target_path)
-                    else:
-                        target_path.unlink()
-                
-                # 移动项目
-                shutil.move(str(source_path), str(target_path))
-                logger.info(f"移动: {item_name}")
-                moved_count += 1
-            except Exception as e:
-                logger.warning(f"移动 {item_name} 时出错: {str(e)}")
-        
-        return moved_count
-    
-    def cleanup_subfolder(self, subfolder_path: Path):
-        """
-        清理一级子目录，只保留15个必需文件/文件夹
-        
-        Args:
-            subfolder_path: 一级子目录路径
-        """
-        # 必须保留的15个项目（包括sample.json）
-        keep_items = [
-            "annotations.json",                   # 从外部复制并重命名
-            "camera_cam_3M_front",               # 文件夹
-            "camera_cam_3M_left",                # 文件夹
-            "camera_cam_3M_right",               # 文件夹
-            "camera_cam_3M_rear",                # 文件夹
-            "camera_cam_8M_wa_front",            # 文件夹
-            "combined_scales",                   # 文件夹
-            "ins.json",                          # 文件
-            "iv_points_front_left",              # 文件夹
-            "iv_points_front_mid",               # 文件夹
-            "iv_points_front_right",             # 文件夹
-            "iv_points_rear_left",               # 文件夹
-            "iv_points_rear_right",              # 文件夹
-            "sensor_config_combined_latest.json", # 文件
-            "sample.json"                        # 文件 - 必需文件
-        ]
-        
-        # 检查子目录中的项目
-        items_to_remove = []
-        for item in subfolder_path.iterdir():
-            if item.name not in keep_items:
-                items_to_remove.append(item)
-        
-        for item in items_to_remove:
-            try:
-                if item.is_dir():
-                    shutil.rmtree(item)
-                    logger.info(f"删除无关文件夹: {item.name}")
-                else:
-                    item.unlink()
-                    logger.info(f"删除无关文件: {item.name}")
-            except Exception as e:
-                logger.warning(f"删除 {item.name} 时出错: {str(e)}")
-        
-        # 验证最终结果
-        final_items = list(subfolder_path.iterdir())
-        final_count = len(final_items)
-        
-        if final_count == 15:
-            logger.info(f"✅ 一级子目录包含所有15个必需项目")
-        elif final_count > 15:
-            logger.warning(f"⚠️ 一级子目录包含 {final_count} 个项目，超过15个")
-            # 列出多余的项目
-            current_items = [item.name for item in final_items]
-            extra_items = [item for item in current_items if item not in keep_items]
-            logger.warning(f"多余的项目: {extra_items}")
-        else:
-            logger.warning(f"⚠️ 一级子目录只有 {final_count} 个项目，缺失 {15-final_count} 个项目")
-            
-            # 列出缺失的项目
-            current_items = [item.name for item in final_items]
-            missing_items = [item for item in keep_items if item not in current_items]
-            logger.warning(f"缺失的项目: {missing_items}")
-    
-    def process_zip(self, zip_path: Path) -> Optional[Path]:
-        """
-        处理单个ZIP文件
-        
-        Args:
-            zip_path: ZIP文件路径
-            
-        Returns:
-            处理后新ZIP文件的路径，如果失败则返回None
-        """
-        logger.info(f"开始处理文件: {zip_path.name}")
-        
-        # 从ZIP文件名提取子文件夹名称（去掉扩展名）
-        zip_stem = zip_path.stem
-        
-        # 在指定的临时目录中创建临时目录
-        try:
-            # 使用tempfile.TemporaryDirectory，但指定目录
-            temp_dir = tempfile.mkdtemp(dir=str(self.temp_dir))
-            temp_path = Path(temp_dir)
-            logger.info(f"创建临时目录: {temp_path}")
-        except Exception as e:
-            logger.error(f"创建临时目录失败: {str(e)}")
-            return None
-        
-        try:
-            # 解压ZIP文件
-            logger.info(f"解压文件...")
-            
-            # 检查ZIP文件大小
-            zip_size_mb = zip_path.stat().st_size / (1024 * 1024)
-            logger.info(f"ZIP文件大小: {zip_size_mb:.1f} MB")
-            
-            # 检查临时目录空间是否足够
-            try:
-                usage = psutil.disk_usage(str(self.temp_dir))
-                free_gb = usage.free / (1024**3)
-                required_gb = zip_size_mb / 1024 * 3  # 假设需要3倍空间用于解压和处理
-                
-                if free_gb < required_gb:
-                    logger.error(f"临时目录空间不足。可用空间: {free_gb:.1f} GB，预计需要: {required_gb:.1f} GB")
-                    return None
-            except:
-                pass  # 如果检查空间失败，继续处理
-            
-            with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                zip_ref.extractall(temp_path)
-            
-            # 从外部JSON目录查找JSON文件
-            logger.info(f"查找外部JSON文件...")
-            external_json = self.find_external_json(zip_stem)
-            if not external_json:
-                logger.warning(f"未找到与 {zip_stem} 对应的JSON文件")
-                # 清理临时目录
-                shutil.rmtree(temp_path, ignore_errors=True)
-                return None
-            
-            # 找到包含其他14个必需文件的目录
-            logger.info("正在寻找必须文件（文件夹）...")
-            common_dir = self.find_common_directory_for_all_items(temp_path)
-            if not common_dir:
-                logger.warning(f"未找到包含必需文件的目录")
-                # 清理临时目录
-                shutil.rmtree(temp_path, ignore_errors=True)
-                return None
-            
-            # 创建一级子目录
-            subfolder_path = temp_path / zip_stem
-            subfolder_path.mkdir(parents=True, exist_ok=True)
-            
-            # 复制外部JSON文件到一级子目录并重命名
-            annotations_path = subfolder_path / "annotations.json"
-            try:
-                shutil.copy2(str(external_json), str(annotations_path))
-                logger.info(f"复制并重命名: {external_json.name} -> annotations.json")
-            except Exception as e:
-                logger.warning(f"复制JSON文件时出错: {str(e)}")
-                # 清理临时目录
-                shutil.rmtree(temp_path, ignore_errors=True)
-                return None
-            
-            # 收集并移动其他14个必需项目到一级子目录
-            moved_count = self.collect_and_move_all_required_items(temp_path, common_dir, subfolder_path)
-            logger.info(f"已移动 {moved_count} 个项目到一级子目录")
-            
-            # 清理一级子目录，只保留15个必需项目
-            logger.info("清理一级子目录...")
-            self.cleanup_subfolder(subfolder_path)
-            
-            # 确保子目录不为空
-            if not any(subfolder_path.iterdir()):
-                logger.error(f"一级子目录为空，无法创建ZIP")
-                # 清理临时目录
-                shutil.rmtree(temp_path, ignore_errors=True)
-                return None
-            
-            # 创建新的ZIP文件
-            new_zip_path = zip_path.parent / f"processed_{zip_path.name}"
-            logger.info(f"创建新ZIP文件...")
-            
-            with zipfile.ZipFile(new_zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
-                # 将一级子目录内的所有项目添加到ZIP中
-                for item_path in subfolder_path.rglob("*"):
-                    if item_path.is_file():
-                        # 计算在ZIP中的相对路径
-                        arcname = item_path.relative_to(temp_path)
-                        zipf.write(item_path, arcname)
-            
-            # 打印新ZIP文件大小
-            file_size_mb = new_zip_path.stat().st_size / (1024 * 1024)
-            logger.info(f"新ZIP文件大小: {file_size_mb:.1f} MB")
-            
-            # 清理临时目录
-            logger.info(f"清理临时目录...")
-            shutil.rmtree(temp_path, ignore_errors=True)
-            
-            return new_zip_path
-            
-        except Exception as e:
-            logger.error(f"处理文件时出错: {str(e)}")
-            # 清理临时目录
-            try:
-                shutil.rmtree(temp_path, ignore_errors=True)
-            except:
-                pass
-            return None
-    
-    def connect_to_server(self) -> Optional[paramiko.SSHClient]:
-        """
-        连接到服务器
-        
-        Returns:
-            SSH客户端对象，如果连接失败则返回None
-        """
-        try:
-            # 创建SSH客户端
-            ssh = paramiko.SSHClient()
-            ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
-            
-            logger.info(f"连接到服务器: {self.server_user}@{self.server_ip}")
-            
-            # 使用默认的SSH密钥
-            ssh.connect(
-                hostname=self.server_ip,
-                username=self.server_user,
-                timeout=30
-            )
-            
-            return ssh
-            
-        except Exception as e:
-            logger.error(f"连接服务器失败: {str(e)}")
-            return None
-    
-    def upload_and_process_on_server(self, ssh: paramiko.SSHClient, local_zip_path: Path) -> bool:
-        """
-        上传文件到服务器并处理
-        
-        Args:
-            ssh: SSH客户端
-            local_zip_path: 本地ZIP文件路径
-            
-        Returns:
-            操作是否成功
-        """
-        try:
-            # 创建SFTP客户端
-            sftp = ssh.open_sftp()
-            
-            # 确保服务器目录存在
-            stdin, stdout, stderr = ssh.exec_command(f"mkdir -p {self.server_dir}")
-            stdout.channel.recv_exit_status()
-            
-            # 上传文件
-            remote_path = self.server_dir / local_zip_path.name
-            logger.info(f"上传文件到服务器...")
-            
-            # 获取文件大小
-            file_size = local_zip_path.stat().st_size
-            file_size_mb = file_size / (1024 * 1024)
-            logger.info(f"文件大小: {file_size_mb:.1f} MB")
-            
-            # 设置上传进度回调
-            last_percent = 0
-            def upload_progress(transferred, total):
-                nonlocal last_percent
-                if total > 0:
-                    percent = transferred / total * 100
-                    if percent - last_percent >= 10 or percent == 100:
-                        transferred_mb = transferred / (1024 * 1024)
-                        total_mb = total / (1024 * 1024)
-                        logger.info(f"上传进度: {percent:.0f}% ({transferred_mb:.1f}/{total_mb:.1f} MB)")
-                        last_percent = percent
-            
-            sftp.put(str(local_zip_path), str(remote_path), callback=upload_progress)
-            sftp.close()
-            
-            # 在服务器上解压文件
-            logger.info(f"在服务器上解压文件...")
-            unzip_cmd = f"unzip -o '{remote_path}' -d '{self.server_dir}'"
-            stdin, stdout, stderr = ssh.exec_command(unzip_cmd)
-            exit_status = stdout.channel.recv_exit_status()
-            
-            if exit_status != 0:
-                error_msg = stderr.read().decode()
-                logger.error(f"服务器解压失败: {error_msg}")
-                return False
-            
-            # 删除服务器上的ZIP文件
-            logger.info(f"删除服务器上的ZIP文件...")
-            rm_cmd = f"rm -f '{remote_path}'"
-            stdin, stdout, stderr = ssh.exec_command(rm_cmd)
-            stdout.channel.recv_exit_status()
-            
-            return True
-            
-        except Exception as e:
-            logger.error(f"服务器处理失败: {str(e)}")
-            return False
-    
-    def process_all_zips(self):
-        """处理所有ZIP文件"""
-        # 查找所有ZIP文件
-        zip_files = list(self.local_dir.glob("*.zip"))
-        # 排除已处理的文件
-        zip_files = [z for z in zip_files if not z.name.startswith("processed_")]
-        
-        if not zip_files:
-            logger.warning(f"未找到ZIP文件")
-            return
-        
-        logger.info(f"找到 {len(zip_files)} 个ZIP文件")
-        
-        # 连接到服务器
-        ssh = self.connect_to_server()
-        if not ssh:
-            logger.error("无法连接到服务器，停止处理")
-            return
-        
-        processed_count = 0
-        failed_count = 0
-        
-        try:
-            for zip_path in zip_files:
-                logger.info(f"处理第 {processed_count + failed_count + 1}/{len(zip_files)} 个文件")
-                
-                # 处理ZIP文件
-                processed_zip = self.process_zip(zip_path)
-                
-                if processed_zip:
-                    # 上传到服务器并处理
-                    if self.upload_and_process_on_server(ssh, processed_zip):
-                        processed_count += 1
-                        logger.info(f"文件处理成功: {zip_path.name}")
-                    else:
-                        failed_count += 1
-                        logger.error(f"文件上传失败: {zip_path.name}")
-                    
-                    # 删除处理后的临时ZIP文件
-                    try:
-                        processed_zip.unlink()
-                    except Exception:
-                        pass
-                else:
-                    failed_count += 1
-                    logger.error(f"文件处理失败: {zip_path.name}")
-        
-        finally:
-            # 关闭SSH连接
-            ssh.close()
-        
-        logger.info(f"处理完成！总计: {len(zip_files)}")
-        logger.info(f"成功: {processed_count}, 失败: {failed_count}")
+# 嵌入的远程工作脚本代码
+# 这个脚本会被上传到服务器并执行
+REMOTE_WORKER_CODE = """
+import os
+import sys
+import shutil
+import zipfile
+import logging
+import argparse
+from pathlib import Path
 
+logging.basicConfig(level=logging.INFO, format='[Remote] %(message)s')
+logger = logging.getLogger(__name__)
+
+def find_common_directory_for_all_items(extract_dir):
+    other_required_items = [
+        "camera_cam_3M_front", "camera_cam_3M_left", "camera_cam_3M_right", 
+        "camera_cam_3M_rear", "camera_cam_8M_wa_front", "combined_scales", 
+        "ins.json", "iv_points_front_left", "iv_points_front_mid", 
+        "iv_points_front_right", "iv_points_rear_left", "iv_points_rear_right", 
+        "sensor_config_combined_latest.json", "sample.json"
+    ]
+    
+    directory_counts = {}
+    for root, dirs, files in os.walk(extract_dir):
+        current_dir = Path(root)
+        count = 0
+        for name in dirs + files:
+            if name in other_required_items:
+                count += 1
+        if count > 0:
+            directory_counts[current_dir] = count
+            
+    if not directory_counts:
+        return None
+    return max(directory_counts.items(), key=lambda x: x[1])[0]
+
+def cleanup_and_organize(extract_dir, common_dir, target_dir, json_path, rename_json):
+    # 1. 创建目标目录
+    target_dir.mkdir(parents=True, exist_ok=True)
+    
+    # 2. 移动 JSON 并重命名
+    if rename_json:
+        target_json_name = "annotations.json"
+    else:
+        target_json_name = json_path.name
+        
+    shutil.move(str(json_path), str(target_dir / target_json_name))
+    
+    # 3. 移动必需项目
+    keep_items = [
+        "annotations.json", "sample.json", "ins.json", "sensor_config_combined_latest.json",
+        "combined_scales", "camera_cam_3M_front", "camera_cam_3M_left", 
+        "camera_cam_3M_right", "camera_cam_3M_rear", "camera_cam_8M_wa_front", 
+        "iv_points_front_left", "iv_points_front_mid", "iv_points_front_right", 
+        "iv_points_rear_left", "iv_points_rear_right"
+    ]
+    
+    # 如果不重命名，需要确保原文件名也在保留列表中，否则会被清理掉
+    if not rename_json and target_json_name not in keep_items:
+        keep_items.append(target_json_name)
+    
+    # 从 common_dir 移动到 target_dir
+    # 注意：如果 common_dir 就是 target_dir (原地操作)，则不需要移动，只需要删除多余的
+    # 但为了安全，我们通常建议解压到 temp，然后移动到 final
+    
+    # 这里简化逻辑：从 common_dir 移动所有在白名单里的东西到 target_dir
+    for item_name in keep_items:
+        if item_name == target_json_name: continue # 已经处理过
+        
+        src = common_dir / item_name
+        dst = target_dir / item_name
+        
+        if src.exists():
+            if dst.exists():
+                if dst.is_dir(): shutil.rmtree(dst)
+                else: dst.unlink()
+            shutil.move(str(src), str(dst))
+        else:
+            # 尝试在子文件夹搜索 (兼容旧逻辑)
+            pass 
+
+    # 4. 再次检查并清理 target_dir 中多余的文件
+    for item in target_dir.iterdir():
+        if item.name not in keep_items:
+            if item.is_dir(): shutil.rmtree(item)
+            else: item.unlink()
 
 def main():
-    """主函数"""
-    # 配置参数
-    LOCAL_DIR = "/media/zgw/WD/from_rere/1230frame/"           # 本地ZIP文件目录
-    JSON_DIR = "/media/zgw/WD/from_rere/1230导出/拉框/"        # JSON文件目录
-    SERVER_IP = "222.223.112.212"                             # 服务器IP地址
-    SERVER_USER = "user"                                      # 服务器用户名
-    SERVER_DIR = "/data01/dataset/scenesnew"                  # 服务器目标目录
-    TEMP_DIR = "/media/zgw/WD/"                           # 临时目录，使用WD硬盘上的空间
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--zip", required=True)
+    parser.add_argument("--json", required=True)
+    parser.add_argument("--out", required=True)
+    parser.add_argument("--rename_json", type=str, default="True")
+    args = parser.parse_args()
+    
+    zip_path = Path(args.zip)
+    json_path = Path(args.json)
+    output_root = Path(args.out)
+    do_rename = args.rename_json.lower() == "true"
+    
+    zip_stem = zip_path.stem
+    final_output_dir = output_root / zip_stem
+    
+    # 临时解压目录
+    temp_extract_dir = output_root / f"temp_{zip_stem}"
+    if temp_extract_dir.exists():
+        shutil.rmtree(temp_extract_dir)
+    temp_extract_dir.mkdir(parents=True, exist_ok=True)
     
     try:
-        # 创建临时目录（如果不存在）
-        temp_path = Path(TEMP_DIR)
-        temp_path.mkdir(parents=True, exist_ok=True)
+        logger.info(f"解压 {zip_path.name} ...")
+        with zipfile.ZipFile(zip_path, 'r') as zf:
+            zf.extractall(temp_extract_dir)
+            
+        logger.info("寻找数据根目录...")
+        common_dir = find_common_directory_for_all_items(temp_extract_dir)
+        if not common_dir:
+            raise Exception("未找到包含必需文件的目录")
+            
+        logger.info(f"清洗并移动数据到 {final_output_dir} ...")
+        cleanup_and_organize(temp_extract_dir, common_dir, final_output_dir, json_path, do_rename)
         
-        # 创建处理器
-        processor = ZipProcessor(
-            local_dir=LOCAL_DIR,
-            json_dir=JSON_DIR,
-            server_ip=SERVER_IP,
-            server_user=SERVER_USER,
-            server_dir=SERVER_DIR,
-            temp_dir=TEMP_DIR
-        )
-        
-        # 处理所有ZIP文件
-        processor.process_all_zips()
+        logger.info("完成。")
         
     except Exception as e:
-        logger.error(f"处理过程中发生错误: {str(e)}")
-
+        logger.error(f"错误: {str(e)}")
+        sys.exit(1)
+    finally:
+        # 清理临时解压目录
+        if temp_extract_dir.exists():
+            shutil.rmtree(temp_extract_dir)
 
 if __name__ == "__main__":
-    # 安装依赖：pip install psutil paramiko
     main()
+"""
+
+class RemoteOrchestrator:
+    def __init__(self):
+        self.ssh = None
+        self.sftp = None
+        self.local_json_dir = Path(LOCAL_JSON_DIR)
+        
+    def connect(self):
+        try:
+            self.ssh = paramiko.SSHClient()
+            self.ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+            logger.info(f"正在连接服务器 {SERVER_IP}...")
+            self.ssh.connect(SERVER_IP, username=SERVER_USER, timeout=10)
+            self.sftp = self.ssh.open_sftp()
+            logger.info("服务器连接成功")
+            return True
+        except Exception as e:
+            logger.error(f"连接失败: {e}")
+            return False
+
+    def deploy_worker_script(self):
+        """将 worker 脚本写入服务器临时文件"""
+        try:
+            with self.sftp.file("/tmp/zip_worker.py", "w") as f:
+                f.write(REMOTE_WORKER_CODE)
+            logger.info("已部署远程工作脚本")
+        except Exception as e:
+            logger.error(f"部署脚本失败: {e}")
+            raise
+
+    def get_remote_zips(self):
+        """获取远程未处理的 ZIP 文件列表"""
+        # 查找所有 .zip
+        stdin, stdout, stderr = self.ssh.exec_command(f"ls {SERVER_ZIP_DIR}/*.zip")
+        files = stdout.read().decode().splitlines()
+        
+        zips = []
+        for f in files:
+            path = Path(f.strip())
+            # 排除已处理的 (以 processed_ 开头)
+            if not path.name.startswith("processed_"):
+                zips.append(path)
+        return zips
+
+    def find_local_json(self, zip_stem):
+        """在本地查找对应的 JSON"""
+        # 1. 精确匹配
+        exact = self.local_json_dir / f"{zip_stem}.json"
+        if exact.exists():
+            return exact
+        
+        # 2. 模糊匹配
+        for f in self.local_json_dir.glob("*.json"):
+            if zip_stem in f.stem:
+                return f
+        return None
+
+    def process(self):
+        if not self.connect():
+            return
+
+        self.deploy_worker_script()
+        
+        remote_zips = self.get_remote_zips()
+        logger.info(f"服务器上发现 {len(remote_zips)} 个待处理 ZIP 文件")
+        
+        for i, zip_path in enumerate(remote_zips):
+            zip_name = zip_path.name
+            zip_stem = zip_path.stem
+            logger.info(f"[{i+1}/{len(remote_zips)}] 处理: {zip_name}")
+            
+            # 1. 查找本地 JSON
+            local_json = self.find_local_json(zip_stem)
+            if not local_json:
+                logger.warning(f"  -> 跳过: 本地未找到对应的 JSON 文件")
+                continue
+            
+            # 2. 上传 JSON 到服务器临时位置
+            remote_json_temp = f"/tmp/{local_json.name}"
+            try:
+                self.sftp.put(str(local_json), remote_json_temp)
+                logger.info(f"  -> 已上传 JSON: {local_json.name}")
+            except Exception as e:
+                logger.error(f"  -> 上传 JSON 失败: {e}")
+                continue
+                
+            # 3. 执行远程处理
+            # python3 /tmp/zip_worker.py --zip <zip> --json <json> --out <out_dir> --rename_json <True/False>
+            cmd = f"python3 /tmp/zip_worker.py --zip '{zip_path}' --json '{remote_json_temp}' --out '{SERVER_OUTPUT_DIR}' --rename_json '{RENAME_JSON}'"
+            
+            stdin, stdout, stderr = self.ssh.exec_command(cmd)
+            
+            # 实时打印远程输出
+            exit_status = stdout.channel.recv_exit_status()
+            out_log = stdout.read().decode().strip()
+            err_log = stderr.read().decode().strip()
+            
+            if exit_status == 0:
+                logger.info(f"  -> 远程处理成功")
+                # 4. 重命名原始 ZIP 以标记为已处理 (避免重复处理)
+                # 也可以选择删除: rm_cmd = f"rm '{zip_path}'"
+                new_name = zip_path.parent / f"processed_{zip_name}"
+                rename_cmd = f"mv '{zip_path}' '{new_name}'"
+                self.ssh.exec_command(rename_cmd)
+                logger.info(f"  -> 原始文件已重命名为: processed_{zip_name}")
+            else:
+                logger.error(f"  -> 远程处理失败")
+                logger.error(f"  -> 错误日志: {err_log}")
+                if out_log: logger.error(f"  -> 输出日志: {out_log}")
+
+        self.ssh.close()
+        logger.info("所有任务完成")
+
+if __name__ == "__main__":
+    # 确保本地 JSON 目录存在
+    if not Path(LOCAL_JSON_DIR).exists():
+        logger.error(f"本地 JSON 目录不存在: {LOCAL_JSON_DIR}")
+    else:
+        orchestrator = RemoteOrchestrator()
+        orchestrator.process()
